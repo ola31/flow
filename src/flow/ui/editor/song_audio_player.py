@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, QUrl
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, QVariantAnimation
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QRegion
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSlider,
+    QStyle, QVBoxLayout, QWidget
+)
 
 from flow.domain.song import Song
 from flow.ui.icons import icon_qicon
 from flow.ui.styles import ACCENT, ACCENT_HOVER, BG_ELEVATED, BG_HOVER, BORDER, FONT_SM, SP_SM, SP_LG, TEXT_PRIMARY, TEXT_SECONDARY
+
+
+FADE_MS = 400
+QUEUE_ROWS = 5          # rows shown before the reservation list scrolls
 
 
 class _RoundButton(QPushButton):
@@ -47,6 +55,18 @@ class SongAudioPlayer(QWidget):
         self._expanded = False
         self._files: list[Path] = []
         self._index = 0
+        # Shuffle walks a permutation instead of the file order, so every track
+        # is heard once before any repeats.
+        self._shuffle_on = False
+        self._order: list[int] = []
+        self._pos = 0
+        # A reservation overrides the next step once, without cutting playback.
+        self._queued: int | None = None
+        # Output volume is the slider times this fade gain, so a crossfade and
+        # the user's slider never fight over the same value.
+        self._gain = 1.0
+        self._fade: QVariantAnimation | None = None
+        self._queue_popup: QListWidget | None = None
         self._player: QMediaPlayer | None = None
         self._output: QAudioOutput | None = None
         self._devices: QMediaDevices | None = None
@@ -70,10 +90,11 @@ class SongAudioPlayer(QWidget):
         panel_layout.setContentsMargins(SP_LG, SP_LG, SP_LG, SP_LG)
         panel_layout.setSpacing(SP_SM)
         tracks = QHBoxLayout()
+        nextup = QHBoxLayout()
         transport = QHBoxLayout()
         progress = QHBoxLayout()
         timing = QHBoxLayout()
-        for row in (tracks, progress, timing, transport):
+        for row in (tracks, nextup, progress, timing, transport):
             row.setSpacing(SP_SM)
             panel_layout.addLayout(row)
         root.addWidget(self._panel)
@@ -92,9 +113,37 @@ class SongAudioPlayer(QWidget):
         self._next = QPushButton()
         self._name = QLabel()
         self._name.setMinimumWidth(0)
-        self._name.setStyleSheet(f"background: transparent; color: {TEXT_PRIMARY}; border: none;")
+        self._name.setStyleSheet(
+            f"background: transparent; color: {TEXT_PRIMARY}; border: none;"
+        )
+        self._next_up = QLabel()
+        self._next_up.setMinimumWidth(0)
+        self._next_up.hide()
         self._play = _RoundButton()
         self._stop = QPushButton()
+        self._shuffle = QPushButton("랜덤")
+        self._shuffle.setCheckable(True)
+        self._shuffle.setFixedHeight(32)
+        self._shuffle.setMinimumWidth(48)
+        self._shuffle.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: 1px solid {BORDER}; "
+            f"border-radius: 12px; padding: 0 {SP_SM}px; color: {TEXT_SECONDARY}; "
+            f"font-size: {FONT_SM}px; }}"
+            f"QPushButton:hover {{ background: {BG_HOVER}; }}"
+            f"QPushButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; "
+            f"color: {TEXT_PRIMARY}; }}"
+        )
+        self._queue = QPushButton()
+        self._queue.setCheckable(True)
+        self._queue.setFixedSize(32, 32)
+        self._queue.setIconSize(QSize(18, 18))
+        self._queue.setIcon(icon_qicon("queue_music", 18, TEXT_SECONDARY))
+        self._queue.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: 1px solid {BORDER}; "
+            "border-radius: 16px; padding: 0px; }"
+            f"QPushButton:hover {{ background: {BG_HOVER}; }}"
+            f"QPushButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}"
+        )
         for button in (self._previous, self._next, self._play, self._stop):
             button.setFixedSize(32, 32)
             button.setIconSize(QSize(18, 18))
@@ -105,7 +154,9 @@ class SongAudioPlayer(QWidget):
         self._stop.setIcon(icon_qicon("refresh", 18, TEXT_SECONDARY))
         for button, title in ((self._previous, "이전 음원"),
                               (self._next, "다음 음원"),
-                              (self._stop, "처음부터 재생")):
+                              (self._stop, "처음부터 재생"),
+                              (self._shuffle, "랜덤 순서로 재생"),
+                              (self._queue, "다음곡 예약")):
             button.setToolTip(title)
             button.setAccessibleName(title)
         self._seek = QSlider(Qt.Orientation.Horizontal)
@@ -140,18 +191,21 @@ class SongAudioPlayer(QWidget):
         volume_row.addWidget(self._volume_value)
         panel_layout.addLayout(volume_row)
         self._volume.valueChanged.connect(self._set_volume)
-        for control in (self._previous, self._name, self._next, self._play,
-                        self._stop, self._seek, self._time, self._message,
-                        self._volume):
+        for control in (self._previous, self._name, self._next_up, self._next,
+                        self._play, self._stop, self._shuffle, self._queue,
+                        self._seek, self._time, self._message, self._volume):
             control.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             control.installEventFilter(self)
         tracks.addWidget(self._name, 1)
+        nextup.addWidget(self._next_up, 1)
         transport.addStretch()
         transport.addWidget(self._previous)
         transport.addWidget(self._play)
         transport.addWidget(self._stop)
         transport.addWidget(self._next)
         transport.addStretch()
+        transport.addWidget(self._queue)
+        transport.addWidget(self._shuffle)
         progress.addWidget(self._seek, 1)
         timing.addWidget(self._message, 1)
         timing.addWidget(self._time)
@@ -160,6 +214,8 @@ class SongAudioPlayer(QWidget):
         self._next.clicked.connect(lambda: self._change_track(1))
         self._play.clicked.connect(self._toggle_play)
         self._stop.clicked.connect(self._restart)
+        self._shuffle.toggled.connect(self._set_shuffle)
+        self._queue.clicked.connect(self._show_queue_menu)
         self._seek.sliderMoved.connect(self._preview_position)
         self._seek.sliderReleased.connect(self._seek_to_position)
         self._seek.actionTriggered.connect(self._seek_action)
@@ -178,6 +234,13 @@ class SongAudioPlayer(QWidget):
     def _place_overlay(self) -> None:
         parent = self.parentWidget()
         width = min(320, max(44, parent.width() - 24)) if parent else 320
+        # Recompute the panel before measuring it: a row that was just shown or
+        # hidden leaves a stale sizeHint, and the overlay would keep the wrong
+        # height and overlap whatever sits below it.
+        panel_layout = self._panel.layout()
+        if panel_layout is not None:
+            panel_layout.invalidate()
+            panel_layout.activate()
         height = self._panel.sizeHint().height() + SP_SM + 44
         self.setFixedSize(width if self._expanded else 44,
                           height if self._expanded else 44)
@@ -193,6 +256,7 @@ class SongAudioPlayer(QWidget):
                       max(0, parent.height() - self.height() - 12))
             self.raise_()
         self._update_track_title()
+        self._update_next_up()
 
     def _update_track_title(self) -> None:
         title = self._files[self._index].stem if self._files else ""
@@ -218,6 +282,8 @@ class SongAudioPlayer(QWidget):
             self.stop()
             self._files = files
             self._index = 0
+            self._queued = None
+            self._reshuffle(keep_current=True)
             self._refresh_track()
             self.set_expanded(False)
         self.setVisible(bool(files))
@@ -228,14 +294,176 @@ class SongAudioPlayer(QWidget):
         self._update_track_title()
         self._previous.setVisible(len(self._files) > 1)
         self._next.setVisible(len(self._files) > 1)
+        self._shuffle.setVisible(len(self._files) > 1)
+        self._queue.setVisible(len(self._files) > 1)
+        self._refresh_queue_button()
         self._message.clear()
 
-    def _change_track(self, offset: int) -> None:
+    def _show_queue_menu(self) -> None:
+        """Pick what plays after the current track, without interrupting it."""
         if not self._files:
             return
+        if self._queue_popup is not None:
+            self._queue_popup.close()
+        popup = QListWidget(self)
+        self._queue_popup = popup
+        popup.setWindowFlags(Qt.WindowType.Popup)
+        popup.setStyleSheet(
+            f"QListWidget {{ background: {BG_ELEVATED}; border: 1px solid {BORDER}; "
+            f"border-radius: 8px; color: {TEXT_PRIMARY}; font-size: {FONT_SM}px; "
+            f"outline: none; padding: {SP_SM}px; }}"
+            f"QListWidget::item {{ padding: {SP_SM}px; border-radius: 6px; }}"
+            f"QListWidget::item:hover {{ background: {BG_HOVER}; }}"
+            f"QListWidget::item:selected {{ background: {ACCENT}; }}"
+        )
+        # Mouse-only players need a visible way out; Esc alone is not enough.
+        close = QListWidgetItem("닫기")
+        close.setData(Qt.ItemDataRole.UserRole, -2)
+        popup.addItem(close)
+        if self._queued is not None:
+            clear = QListWidgetItem("예약 해제")
+            clear.setData(Qt.ItemDataRole.UserRole, -1)
+            popup.addItem(clear)
+        for i, path in enumerate(self._files):
+            if i == self._queued:
+                mark = "◆ "
+            elif i == self._index:
+                mark = "▶ "
+            else:
+                mark = "    "
+            item = QListWidgetItem(mark + path.stem)
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            popup.addItem(item)
+        popup.itemClicked.connect(lambda chosen: self._pick_queued(popup, chosen))
+        # Cap the height so a long folder scrolls inside the list, and never
+        # let the popup run off the top of the screen.
+        row = popup.sizeHintForRow(0) if popup.count() else 24
+        wanted = min(QUEUE_ROWS, popup.count()) * row + 4 * SP_SM
+        top_left = self._queue.mapToGlobal(self._queue.rect().topLeft())
+        bottom_right = self._queue.mapToGlobal(self._queue.rect().bottomRight())
+        screen = self.screen()
+        area = screen.availableGeometry() if screen is not None else None
+        top = area.top() if area is not None else 0
+        height = max(row + 4 * SP_SM, min(wanted, top_left.y() - top - SP_SM))
+        width = max(240, self._panel.width() - 2 * SP_LG)
+        popup.setFixedHeight(height)
+        popup.setFixedWidth(width)
+        popup.scrollToItem(popup.item(min(popup.count() - 1, self._index)))
+        # The player is anchored bottom-right, so grow leftward and upward and
+        # keep the whole popup inside the screen.
+        x, y = bottom_right.x() - width, top_left.y() - height - SP_SM
+        if area is not None:
+            x = max(area.left(), min(x, area.right() - width))
+            y = max(area.top(), y)
+        popup.move(x, y)
+        popup.show()
+        # Clicking the button already toggled it; restore what is really booked
+        # so dismissing without choosing does not leave it lit.
+        self._refresh_queue_button()
+
+    def _pick_queued(self, popup: QListWidget, item: QListWidgetItem) -> None:
+        index = item.data(Qt.ItemDataRole.UserRole)
+        choice = -2 if index is None else int(index)
+        if choice != -2:        # -2 ("닫기") leaves the booking untouched
+            self._set_queued(None if choice < 0 else choice)
+        popup.close()
+
+    def _set_queued(self, index: int | None) -> None:
+        self._queued = index
+        self._refresh_queue_button()
+
+    def _refresh_queue_button(self) -> None:
+        index = self._queued
+        if index is not None and index >= len(self._files):
+            index = None
+        pending = index is not None
+        self._queue.setChecked(pending)
+        if index is not None:
+            title = self._files[index].stem
+            self._queue.setToolTip(f"다음곡: {title}")
+            self._next_up.setToolTip(f"다음곡: {title}")
+        else:
+            self._queue.setToolTip("다음곡 예약")
+        was_visible = not self._next_up.isHidden()
+        self._next_up.setVisible(pending)
+        if pending:
+            self._update_next_up()
+        if was_visible != pending:
+            # The extra row changes the panel height; without this the overlay
+            # keeps its old fixed size and the controls below it overlap.
+            self._place_overlay()
+
+    def _update_next_up(self) -> None:
+        index = self._queued
+        if index is None or index >= len(self._files):
+            return
+        text = f"다음곡 ▸ {self._files[index].stem}"
+        room = self.width() - 2 * SP_LG
+        # Before the first layout there is no width to measure; eliding then
+        # would leave nothing but an ellipsis.
+        self._next_up.setText(
+            self._next_up.fontMetrics().elidedText(
+                text, Qt.TextElideMode.ElideRight, room
+            ) if room > 40 else text
+        )
+
+    def _goto(self, index: int) -> None:
+        """Jump straight to a track, keeping the shuffle cycle in step."""
         self.stop()
-        self._index = (self._index + offset) % len(self._files)
+        self._index = index
+        if self._shuffle_on and index in self._order:
+            self._pos = self._order.index(index)
         self._refresh_track()
+
+    def _set_shuffle(self, enabled: bool) -> None:
+        # Toggling must not interrupt what is playing; only the queue changes.
+        self._shuffle_on = enabled
+        self._reshuffle(keep_current=True)
+
+    def _reshuffle(self, keep_current: bool) -> None:
+        """Lay out a fresh permutation of every track."""
+        indices = list(range(len(self._files)))
+        random.shuffle(indices)
+        if keep_current and self._index in indices:
+            indices.remove(self._index)
+            indices.insert(0, self._index)
+        elif len(indices) > 1 and indices[0] == self._index:
+            # Starting a new cycle on the track that just played sounds broken.
+            indices.append(indices.pop(0))
+        self._order = indices
+        self._pos = 0
+
+    def _step(self, offset: int) -> None:
+        if self._shuffle_on and len(self._files) > 1:
+            pos = self._pos + offset
+            if pos >= len(self._order):
+                self._reshuffle(keep_current=False)
+            elif pos < 0:
+                self._pos = len(self._order) - 1
+            else:
+                self._pos = pos
+            self._index = self._order[self._pos]
+        else:
+            self._index = (self._index + offset) % len(self._files)
+
+    def _change_track(self, offset: int) -> None:
+        """Carry the current state over: playing crossfades, stopped stays stopped."""
+        if not self._files:
+            return
+        if self._is_playing():
+            self._run_fade(self._gain, 0.0, lambda: self._crossfade_into(offset))
+            return
+        self.stop()
+        self._step(offset)
+        self._refresh_track()
+
+    def _crossfade_into(self, offset: int) -> None:
+        self.stop()
+        self._step(offset)
+        self._refresh_track()
+        self._set_gain(0.0)
+        self._toggle_play()
+        self._run_fade(0.0, 1.0)
 
     def _ensure_player(self) -> QMediaPlayer:
         # No audio device/backend is opened until the user clicks Play.
@@ -251,8 +479,32 @@ class SongAudioPlayer(QWidget):
             self._player.durationChanged.connect(self._duration_changed)
             self._player.positionChanged.connect(self._position_changed)
             self._player.seekableChanged.connect(self._seek.setEnabled)
+            self._player.mediaStatusChanged.connect(self._media_status_changed)
             self._player.errorOccurred.connect(self._error)
         return self._player
+
+    def _media_status_changed(self, status) -> None:
+        """Chain to the next track so a folder of audio plays unattended."""
+        if status != QMediaPlayer.MediaStatus.EndOfMedia:
+            return
+        if len(self._files) <= 1:
+            return
+        # stop() clears the source and re-enters this slot; leave it first.
+        QTimer.singleShot(0, self._play_next)
+
+    def _play_next(self) -> None:
+        if not self._files:
+            return
+        # The track already ended, so there is nothing to fade out of and the
+        # state-preserving path in _change_track does not apply here.
+        queued, self._queued = self._queued, None
+        if queued is not None and queued < len(self._files):
+            self._goto(queued)
+        else:
+            self.stop()
+            self._step(1)
+            self._refresh_track()
+        self._toggle_play()
 
     def _sync_output_device(self) -> None:
         """Follow system output changes (Bluetooth/USB) without changing volume."""
@@ -263,9 +515,38 @@ class SongAudioPlayer(QWidget):
 
     def _set_volume(self, value: int) -> None:
         self._volume_value.setText(f"{value}%")
+        self._apply_volume()
+
+    def _apply_volume(self) -> None:
         if self._output is not None:
             # Adjust only this media output's gain, never the system mixer.
-            self._output.setVolume(value / 100.0)
+            self._output.setVolume(self._volume.value() / 100.0 * self._gain)
+
+    def _set_gain(self, value) -> None:
+        self._gain = max(0.0, min(1.0, float(value)))
+        self._apply_volume()
+
+    def _is_playing(self) -> bool:
+        return (self._player is not None
+                and self._player.playbackState()
+                == QMediaPlayer.PlaybackState.PlayingState)
+
+    def _run_fade(self, start: float, end: float, on_done=None) -> None:
+        if self._fade is not None:
+            self._fade.stop()
+        self._set_gain(start)
+        fade = QVariantAnimation(self)
+        fade.setStartValue(float(start))
+        fade.setEndValue(float(end))
+        fade.setDuration(FADE_MS)
+        fade.valueChanged.connect(self._set_gain)
+        # Land exactly on the target: a very short duration may emit no value,
+        # and stopping short of 1.0 would leave playback silent.
+        fade.finished.connect(lambda: self._set_gain(end))
+        if on_done is not None:
+            fade.finished.connect(on_done)
+        self._fade = fade
+        fade.start()
 
     def _toggle_play(self) -> None:
         if not self._files:
@@ -288,6 +569,11 @@ class SongAudioPlayer(QWidget):
         player.play()
 
     def stop(self) -> None:
+        # Drop any fade in flight: the next play must start at full volume.
+        if self._fade is not None:
+            self._fade.stop()
+            self._fade = None
+        self._set_gain(1.0)
         if self._player is not None:
             self._player.stop()
             self._player.setSource(QUrl())

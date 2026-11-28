@@ -44,6 +44,7 @@ class FakePlayer(QObject):
     durationChanged = Signal(int)
     positionChanged = Signal(int)
     seekableChanged = Signal(bool)
+    mediaStatusChanged = Signal(object)
     errorOccurred = Signal(object, str)
 
     def __init__(self, parent=None):
@@ -105,6 +106,7 @@ def player(qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr(audio, "QAudioOutput", FakeOutput)
     monkeypatch.setattr(audio, "QMediaDevices", FakeDevices)
     monkeypatch.setattr(FakeDevices, "default", "speakers")
+    monkeypatch.setattr(audio, "FADE_MS", 0)   # crossfades must not slow tests
     widget = audio.SongAudioPlayer()
     qtbot.addWidget(widget)
     widget.set_song(song_at(tmp_path))
@@ -215,12 +217,265 @@ def test_same_song_keeps_playback_new_song_stops(player, qtbot, tmp_path):
     assert player.isHidden()
 
 
-def test_track_selection_stops_and_does_not_autoplay(player, qtbot, tmp_path):
+def test_track_selection_while_stopped_stays_stopped(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._next, Qt.MouseButton.LeftButton)
+    qtbot.wait(20)
+    assert player._name.toolTip() == "b.mp3"
+    assert player._player is None or player._player.source().isEmpty()
+
+
+def test_track_selection_while_playing_keeps_playing(player, qtbot, tmp_path):
     player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
     qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
     qtbot.mouseClick(player._next, Qt.MouseButton.LeftButton)
+    qtbot.wait(20)
     assert player._name.toolTip() == "b.mp3"
-    assert player._player.source().isEmpty()
+    assert player._player.state == FakePlayer.PlaybackState.PlayingState
+    assert not player._player.source().isEmpty()
+
+
+def test_pausing_then_skipping_does_not_resume(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)   # pause
+    qtbot.mouseClick(player._next, Qt.MouseButton.LeftButton)
+    qtbot.wait(20)
+    assert player._name.toolTip() == "b.mp3"
+    assert player._player.state != FakePlayer.PlaybackState.PlayingState
+
+
+def test_crossfade_restores_full_volume(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(player._next, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: player._gain == 1.0, timeout=2000)
+    assert player._output.volume == pytest.approx(1.0)
+
+
+def test_real_duration_fade_dips_then_recovers(player, qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(audio, "FADE_MS", 150)
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(player._next, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: player._gain < 1.0, timeout=2000)
+    qtbot.waitUntil(lambda: player._gain == 1.0, timeout=4000)
+    assert player._name.toolTip() == "b.mp3"
+    assert player._player.state == FakePlayer.PlaybackState.PlayingState
+    assert player._output.volume == pytest.approx(1.0)
+
+
+def test_crossfade_respects_the_volume_slider(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._volume.setValue(40)
+    qtbot.mouseClick(player._next, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: player._gain == 1.0, timeout=2000)
+    assert player._output.volume == pytest.approx(0.4)
+
+
+def _finish_track(player, qtbot):
+    """End-of-media arrives, then the deferred advance runs."""
+    player._player.mediaStatusChanged.emit(FakePlayer.MediaStatus.EndOfMedia)
+    qtbot.wait(10)
+
+
+def test_track_end_advances_and_keeps_playing(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    _finish_track(player, qtbot)
+    assert player._name.toolTip() == "b.mp3"
+    assert player._player.state == FakePlayer.PlaybackState.PlayingState
+
+
+def test_last_track_wraps_to_first(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    _finish_track(player, qtbot)
+    _finish_track(player, qtbot)
+    assert player._name.toolTip() == "a.mp3"
+    assert player._player.state == FakePlayer.PlaybackState.PlayingState
+
+
+def test_single_track_does_not_repeat(player, qtbot, monkeypatch):
+    calls = []
+    monkeypatch.setattr(player, "_play_next", lambda: calls.append(1))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    _finish_track(player, qtbot)
+    assert calls == []
+
+
+def test_other_media_status_changes_are_ignored(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._player.mediaStatusChanged.emit(FakePlayer.MediaStatus.BufferedMedia)
+    qtbot.wait(10)
+    assert player._name.toolTip() == "a.mp3"
+
+
+def _queue(player):
+    return [player._files[i].name for i in player._order]
+
+
+def test_shuffle_keeps_current_track_and_covers_every_file(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._shuffle.setChecked(True)
+    assert player._player.state == FakePlayer.PlaybackState.PlayingState
+    assert _queue(player)[0] == "a.mp3"
+    assert sorted(_queue(player)) == ["a.mp3", "b.mp3", "c.mp3"]
+
+
+def test_shuffle_plays_each_track_once_before_repeating(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    player._shuffle.setChecked(True)
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    heard = [player._files[player._index].name]
+    for _ in range(2):
+        _finish_track(player, qtbot)
+        heard.append(player._files[player._index].name)
+    assert sorted(heard) == ["a.mp3", "b.mp3", "c.mp3"]
+
+
+def test_new_cycle_does_not_repeat_the_track_just_played(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    player._shuffle.setChecked(True)
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    for _ in range(9):
+        last = player._index
+        _finish_track(player, qtbot)
+        assert player._index != last
+
+
+def test_shuffle_off_restores_file_order(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    player._shuffle.setChecked(True)
+    player._shuffle.setChecked(False)
+    qtbot.mouseClick(player._next, Qt.MouseButton.LeftButton)
+    assert player._name.toolTip() == "b.mp3"
+
+
+def test_shuffle_hidden_for_a_single_track(player, qtbot, tmp_path):
+    assert player._shuffle.isHidden()
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    assert not player._shuffle.isHidden()
+
+
+def test_queueing_does_not_interrupt_the_current_track(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._set_queued(2)
+    assert player._player.state == FakePlayer.PlaybackState.PlayingState
+    assert player._name.toolTip() == "a.mp3"
+    assert player._queue.isChecked()
+
+
+def test_queued_track_plays_when_current_one_ends(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._set_queued(2)
+    _finish_track(player, qtbot)
+    assert player._name.toolTip() == "c.mp3"
+    assert player._player.state == FakePlayer.PlaybackState.PlayingState
+
+
+def test_reservation_applies_once_then_normal_order_resumes(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._set_queued(2)
+    _finish_track(player, qtbot)
+    assert not player._queue.isChecked()
+    _finish_track(player, qtbot)
+    assert player._name.toolTip() == "a.mp3"
+
+
+def test_reservation_can_be_cleared(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._set_queued(2)
+    player._set_queued(None)
+    _finish_track(player, qtbot)
+    assert player._name.toolTip() == "b.mp3"
+
+
+def test_switching_song_drops_the_reservation(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    player._set_queued(2)
+    player.set_song(song_at(tmp_path, "other", files=("x.mp3", "y.mp3")))
+    assert player._queued is None
+    assert not player._queue.isChecked()
+
+
+def test_reserved_track_name_is_shown(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    assert player._next_up.isHidden()
+    player._set_queued(2)
+    assert not player._next_up.isHidden()
+    assert player._next_up.text()
+    assert player._next_up.toolTip() == "다음곡: c"
+
+
+def test_reserved_name_disappears_once_consumed(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    qtbot.mouseClick(player._play, Qt.MouseButton.LeftButton)
+    player._set_queued(2)
+    _finish_track(player, qtbot)
+    assert player._next_up.isHidden()
+
+
+def test_clearing_the_reservation_hides_the_name(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    player._set_queued(2)
+    player._set_queued(None)
+    assert player._next_up.isHidden()
+
+
+def test_reservation_row_resizes_the_overlay(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3", "c.mp3")))
+    player.set_expanded(True)          # set_song collapses the panel
+    collapsed = player.height()
+    player._set_queued(2)
+    grown = player.height()
+    player._set_queued(None)
+    assert grown > collapsed          # the extra row must enlarge the overlay
+    assert player.height() == collapsed
+
+
+def test_opening_the_selector_does_not_fake_a_reservation(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    player._queue.setChecked(True)      # a real click toggles before our slot runs
+    player._show_queue_menu()
+    assert not player._queue.isChecked()
+    assert player._queued is None
+    player._queue_popup.close()
+
+
+def test_close_row_keeps_the_existing_reservation(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    player._set_queued(1)
+    player._show_queue_menu()
+    popup = player._queue_popup
+    assert popup.item(0).text() == "닫기"
+    player._pick_queued(popup, popup.item(0))
+    assert player._queued == 1
+    assert player._queue.isChecked()
+
+
+def test_clear_row_drops_the_reservation(player, qtbot, tmp_path):
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    player._set_queued(1)
+    player._show_queue_menu()
+    popup = player._queue_popup
+    assert popup.item(1).text() == "예약 해제"
+    player._pick_queued(popup, popup.item(1))
+    assert player._queued is None
+    assert not player._queue.isChecked()
+
+
+def test_queue_button_hidden_for_a_single_track(player, qtbot, tmp_path):
+    assert player._queue.isHidden()
+    player.set_song(song_at(tmp_path, "multi", files=("a.mp3", "b.mp3")))
+    assert not player._queue.isHidden()
 
 
 def test_hiding_stops_and_releases_file(player, qtbot):
