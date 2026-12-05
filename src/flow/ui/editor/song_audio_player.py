@@ -137,7 +137,7 @@ class SongAudioPlayer(QWidget):
         self._queue.setCheckable(True)
         self._queue.setFixedSize(32, 32)
         self._queue.setIconSize(QSize(18, 18))
-        self._queue.setIcon(icon_qicon("queue_music", 18, TEXT_SECONDARY))
+        self._queue.setIcon(icon_qicon("view_list", 18, TEXT_SECONDARY))
         self._queue.setStyleSheet(
             f"QPushButton {{ background: transparent; border: 1px solid {BORDER}; "
             "border-radius: 16px; padding: 0px; }"
