@@ -32,7 +32,8 @@ jobs:
               libxkbcommon0 libxkbcommon-x11-0 \
               libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
               libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
-              libxcb-xinerama0 libxcb-xkb1 && break
+              libxcb-xinerama0 libxcb-xkb1 \
+              libva2 libva-drm2 && break
             echo "apt attempt $attempt failed, retrying in 15s…"
             sleep 15
           done
@@ -83,7 +84,8 @@ jobs:
               libxkbcommon0 libxkbcommon-x11-0 \
               libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
               libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
-              libxcb-xinerama0 libxcb-xkb1 && break
+              libxcb-xinerama0 libxcb-xkb1 \
+              libva2 libva-drm2 && break
             echo "apt attempt $attempt failed, retrying in 15s…"
             sleep 15
           done
